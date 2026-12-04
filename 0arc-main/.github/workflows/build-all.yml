@@ -1,0 +1,336 @@
+name: Build 0arc (Windows, Linux, Android)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Platform to build'
+        required: true
+        default: 'all'
+        type: choice
+        options: [all, windows, linux, android]
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install JavaScript dependencies (including optional packages)
+        run: npm install --include=optional --no-audit --no-fund
+      - name: Install and verify the Windows Tauri native CLI
+        shell: pwsh
+        run: |
+          $version = node -p "require('./node_modules/@tauri-apps/cli/package.json').version"
+          npm install --no-save --include=optional --no-audit --no-fund "@tauri-apps/cli-win32-x64-msvc@$version"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -e "require('@tauri-apps/cli'); console.log('Windows Tauri CLI native binding loaded successfully')"
+      - name: Generate Tauri app icons
+        shell: pwsh
+        run: |
+          node -e "const fs=require('fs'),t='public/icons/icon-1024.png';if(!fs.existsSync(t)||fs.statSync(t).size===0){fs.mkdirSync('public/icons',{recursive:true});const s=fs.existsSync('public/0arc.svg')?fs.readFileSync('public/0arc.svg','utf8'):'';const m=s.match(/data:image\/png;base64,([A-Za-z0-9+\/=\s]+)/);if(m){fs.writeFileSync(t,Buffer.from(m[1].replace(/\s+/g,''),'base64'));}else if(fs.existsSync('src-tauri/icons/icon.png')){fs.copyFileSync('src-tauri/icons/icon.png',t);}}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $iconSrc = if (Test-Path "public/icons/icon-1024.png") { "public/icons/icon-1024.png" } elseif (Test-Path "public/0arc.svg") { "public/0arc.svg" } else { "src-tauri/icons/icon.png" }
+          npx @tauri-apps/cli icon $iconSrc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force "src-tauri/icons/ios", "src-tauri/icons/icon.icns" -ErrorAction SilentlyContinue
+      - name: Typecheck frontend
+        run: npm run lint
+      - name: Build Windows app with Tauri
+        run: npx @tauri-apps/cli build --ci
+      - name: Collect Windows installers
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "windows-output" -Force | Out-Null
+          Get-ChildItem -Path "src-tauri/target/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName "windows-output/0arc-installer.exe"
+          }
+          Get-ChildItem -Path "src-tauri/target/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName "windows-output/0arc-installer.msi"
+          }
+          if (Test-Path "src-tauri/target/release/0arc.exe") {
+            Copy-Item "src-tauri/target/release/0arc.exe" "windows-output/0arc-portable.exe"
+          } elseif (Test-Path "src-tauri/target/release/zeroarc.exe") {
+            Copy-Item "src-tauri/target/release/zeroarc.exe" "windows-output/0arc-portable.exe"
+          }
+          Get-ChildItem -Path "windows-output"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 0arc-windows-exe
+          path: windows-output/*
+          if-no-files-found: error
+
+  build-linux:
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            libfuse2 \
+            file \
+            xdg-utils
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install JavaScript dependencies (including optional packages)
+        run: npm install --include=optional --no-audit --no-fund
+      - name: Install and verify the Linux Tauri native CLI
+        run: |
+          VERSION="$(node -p "require('./node_modules/@tauri-apps/cli/package.json').version")"
+          npm install --no-save --include=optional --no-audit --no-fund "@tauri-apps/cli-linux-x64-gnu@$VERSION"
+          node -e "require('@tauri-apps/cli'); console.log('Linux Tauri CLI native binding loaded successfully')"
+      - name: Generate Tauri app icons
+        run: |
+          node -e "const fs=require('fs'),t='public/icons/icon-1024.png';if(!fs.existsSync(t)||fs.statSync(t).size===0){fs.mkdirSync('public/icons',{recursive:true});const s=fs.existsSync('public/0arc.svg')?fs.readFileSync('public/0arc.svg','utf8'):'';const m=s.match(/data:image\/png;base64,([A-Za-z0-9+\/=\s]+)/);if(m){fs.writeFileSync(t,Buffer.from(m[1].replace(/\s+/g,''),'base64'));}else if(fs.existsSync('src-tauri/icons/icon.png')){fs.copyFileSync('src-tauri/icons/icon.png',t);}}"
+          ICON_SRC="public/icons/icon-1024.png"
+          [ -s "$ICON_SRC" ] || ICON_SRC="public/0arc.svg"
+          [ -s "$ICON_SRC" ] || ICON_SRC="src-tauri/icons/icon.png"
+          npx @tauri-apps/cli icon "$ICON_SRC"
+          rm -rf src-tauri/icons/ios src-tauri/icons/icon.icns
+      - name: Typecheck frontend
+        run: npm run lint
+      - name: Build Linux packages with Tauri
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: npx @tauri-apps/cli build --bundles deb,appimage --ci
+      - name: Collect Linux packages
+        run: |
+          mkdir -p linux-output
+          find src-tauri/target/release/bundle/appimage -name "*.AppImage" -exec cp {} linux-output/ \; 2>/dev/null || true
+          find src-tauri/target/release/bundle/deb -name "*.deb" -exec cp {} linux-output/ \; 2>/dev/null || true
+          ls -lh linux-output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 0arc-linux-appimage
+          path: linux-output/*
+          if-no-files-found: error
+
+  build-android:
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'android'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+      - name: Install Android SDK platform, build tools, and NDK
+        run: |
+          set -euo pipefail
+          set +o pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          AVAILABLE="$(sdkmanager --list || true)"
+          set -o pipefail
+
+          LATEST_PLATFORM="$(printf '%s\n' "$AVAILABLE" | awk '{print $1}' | grep -E '^platforms;android-[0-9]+$' | sort -V | tail -n 1 || true)"
+          LATEST_BT="$(printf '%s\n' "$AVAILABLE" | awk '{print $1}' | grep -E '^build-tools;[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+
+          PLATFORM_PKG="${LATEST_PLATFORM:-platforms;android-35}"
+          BT_PKG="${LATEST_BT:-build-tools;35.0.0}"
+          NDK_PKG="ndk;27.2.12479018"
+
+          echo "Installing Android SDK packages: $PLATFORM_PKG $BT_PKG $NDK_PKG"
+          sdkmanager --install "$PLATFORM_PKG" "$BT_PKG" "$NDK_PKG" </dev/null || \
+            sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "$NDK_PKG" </dev/null
+
+          set +o pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          if [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            echo "::error::Android NDK directory not found under $ANDROID_HOME/ndk"
+            exit 1
+          fi
+          echo "Using NDK_HOME=$NDK_DIR"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install JavaScript dependencies (including optional packages)
+        run: npm install --include=optional --no-audit --no-fund
+      - name: Install and verify the Linux Tauri native CLI
+        run: |
+          VERSION="$(node -p "require('./node_modules/@tauri-apps/cli/package.json').version")"
+          npm install --no-save --include=optional --no-audit --no-fund "@tauri-apps/cli-linux-x64-gnu@$VERSION"
+          node -e "require('@tauri-apps/cli'); console.log('Linux Tauri CLI native binding loaded successfully')"
+      - name: Generate Tauri icons and typecheck frontend
+        run: |
+          node -e "const fs=require('fs'),t='public/icons/icon-1024.png';if(!fs.existsSync(t)||fs.statSync(t).size===0){fs.mkdirSync('public/icons',{recursive:true});const s=fs.existsSync('public/0arc.svg')?fs.readFileSync('public/0arc.svg','utf8'):'';const m=s.match(/data:image\/png;base64,([A-Za-z0-9+\/=\s]+)/);if(m){fs.writeFileSync(t,Buffer.from(m[1].replace(/\s+/g,''),'base64'));}else if(fs.existsSync('src-tauri/icons/icon.png')){fs.copyFileSync('src-tauri/icons/icon.png',t);}}"
+          ICON_SRC="public/icons/icon-1024.png"
+          [ -s "$ICON_SRC" ] || ICON_SRC="public/0arc.svg"
+          [ -s "$ICON_SRC" ] || ICON_SRC="src-tauri/icons/icon.png"
+          npx @tauri-apps/cli icon "$ICON_SRC"
+          rm -rf src-tauri/icons/ios src-tauri/icons/icon.icns
+          npm run lint
+      - name: Initialize Android project, icons, and manifest permissions
+        run: |
+          set -euo pipefail
+          npx @tauri-apps/cli android init --ci --skip-targets-install
+          ICON_SRC="public/icons/icon-1024.png"
+          [ -s "$ICON_SRC" ] || ICON_SRC="public/0arc.svg"
+          [ -s "$ICON_SRC" ] || ICON_SRC="src-tauri/icons/icon.png"
+          npx @tauri-apps/cli icon "$ICON_SRC"
+          rm -rf src-tauri/icons/ios src-tauri/icons/icon.icns
+
+          for BG_XML in \
+            "src-tauri/icons/android/values/ic_launcher_background.xml" \
+            "src-tauri/gen/android/app/src/main/res/values/ic_launcher_background.xml"; do
+            if [ -f "$BG_XML" ]; then
+              sed -i 's/#FFFFFF/#0B0C11/gi' "$BG_XML"
+            fi
+          done
+
+          INSTALLED_API="$(ls -1 "$ANDROID_HOME/platforms" | grep -E '^android-[0-9]+$' | sed 's/android-//' | sort -n | tail -n 1)"
+          if [ -n "$INSTALLED_API" ]; then
+            python3 - "$INSTALLED_API" <<'PY'
+          import glob
+          import re
+          import sys
+
+          installed_api = sys.argv[1]
+          for path in sorted(glob.glob("src-tauri/gen/android/**/*.gradle.kts", recursive=True)):
+              with open(path, "r", encoding="utf-8") as f:
+                  text = f.read()
+              updated = re.sub(r'compileSdk\s*=\s*\d+', f'compileSdk = {installed_api}', text)
+              updated = re.sub(r'targetSdk\s*=\s*\d+', f'targetSdk = {installed_api}', updated)
+              if updated != text:
+                  with open(path, "w", encoding="utf-8") as f:
+                      f.write(updated)
+                  print(f"Configured {path} (API {installed_api})")
+          PY
+          fi
+
+          MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ]; then
+            python3 - "$MANIFEST" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          path = sys.argv[1]
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+
+          additions = []
+          if "android.permission.INTERNET" not in text:
+              additions.append('    <uses-permission android:name="android.permission.INTERNET" />')
+          if "android.permission.CAMERA" not in text:
+              additions.append('    <uses-permission android:name="android.permission.CAMERA" />')
+          if "android.hardware.camera" not in text:
+              additions.append('    <uses-feature android:name="android.hardware.camera" android:required="false" />')
+
+          if additions:
+              marker = "<application"
+              idx = text.find(marker)
+              if idx == -1:
+                  raise RuntimeError("Could not find <application in AndroidManifest.xml")
+              text = text[:idx] + "\n".join(additions) + "\n    " + text[idx:]
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(text)
+
+          ET.parse(path)
+          print("Validated AndroidManifest.xml")
+          PY
+          fi
+      - name: Build Android release APK
+        run: npx @tauri-apps/cli android build --apk --ci
+      - name: Align, sign, and verify Android APK
+        run: |
+          set -euo pipefail
+          mkdir -p android-output
+
+          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*universal*.apk' | head -n 1 || true)"
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1 || true)"
+          fi
+          if [ -z "$RAW_APK" ] || [ ! -s "$RAW_APK" ]; then
+            echo "::error::No APK produced by Tauri Android build."
+            find src-tauri/gen/android/app/build/outputs -maxdepth 5 -print || true
+            exit 1
+          fi
+
+          BUILD_TOOLS_DIR="$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+
+          KEYSTORE="$RUNNER_TEMP/0arc-release.jks"
+          rm -f "$KEYSTORE"
+          keytool -genkeypair -noprompt \
+            -keystore "$KEYSTORE" \
+            -storepass "zeroarc-release" \
+            -keypass "zeroarc-release" \
+            -alias "zeroarc" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=0arc,O=0arc,C=US"
+
+          "$ZIPALIGN" -f -p 4 "$RAW_APK" android-output/0arc-aligned.apk
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE" \
+            --ks-pass "pass:zeroarc-release" \
+            --key-pass "pass:zeroarc-release" \
+            --ks-key-alias "zeroarc" \
+            --out android-output/0arc-android.apk \
+            android-output/0arc-aligned.apk
+
+          rm -f android-output/0arc-aligned.apk android-output/*.idsig
+          "$APKSIGNER" verify --verbose android-output/0arc-android.apk
+          ls -lh android-output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 0arc-android-apk
+          path: android-output/0arc-android.apk
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux, build-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows, Linux, and Android build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Verify release assets
+        run: ls -lh release-assets
+      - name: Publish GitHub Release with direct installers
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
